@@ -66,23 +66,28 @@
 [
   {
     "name": "我的主账号",
-    "email": "account1@example.com",
+    "username": "linuxdo_152506",
     "password": "account1_password"
+  },
+  {
+    "name": "邮箱账号",
+    "email": "account2@example.com",
+    "password": "account2_password"
   },
   {
     "name": "备用账号",
     "provider": "agentrouter",
-    "email": "account2@example.com",
-    "password": "account2_password"
+    "email": "account3@example.com",
+    "password": "account3_password"
   }
 ]
 ```
 
 **字段说明**：
 
-- `email` + `password`：推荐的浏览器登录方式，登录成功后会自动获取 cookies 与用户标识
-- `cookies`：兼容旧版的 session cookies 登录方式
-- `api_user`：session cookies 登录时用于请求头的 new-api-user 参数；邮箱密码登录可省略
+- `username` 或 `email` + `password`：**强烈推荐**。适配 AnyRouter 新版（New API v1.0+）Bearer Token 鉴权，直接调用登录接口换取 `access_token` 并自动完成 `/api/user/checkin` 签到。如果是 Linux.do / GitHub 等 OAuth 登录账号，可在网页 **安全与访问 (`/security`)** 页面设置登录密码后使用 `username` + `password` 登录
+- `cookies`：兼容旧版站点的 session cookies 登录方式（注：新版 AnyRouter 启用了 Refresh Token 轮换，静态 Cookie 无法长期复用）
+- `api_user`：旧版 session cookies 登录时用于请求头的 `new-api-user` 参数；用户名/邮箱密码登录可省略
 - `provider` (可选)：指定使用的服务商，默认为 `anyrouter`
 - `name` (可选)：自定义账号显示名称，用于通知和日志中标识账号
 
@@ -257,10 +262,13 @@
 
 **内置配置说明**：
 
-- `anyrouter`：
-  - `bypass_method: "waf_cookies"`（需要先获取 WAF cookies，然后执行签到）
-  - `sign_in_path: "/api/user/sign_in"`
+- `anyrouter`（已适配 New API v1.0+）：
+  - `auth_mode: "bearer"`（优先通过 `/api/user/login` 获取 Bearer `access_token`）
+  - `bypass_method: "waf_cookies"`（优先纯 HTTP 解算 WAF cookies，失败时自动回退浏览器）
+  - `login_path: "/sign-in"`
+  - `sign_in_path: "/api/user/checkin"`（签到前自动查询当月 `checked_in_today` 状态）
 - `agentrouter`：
+  - `auth_mode: "legacy_cookie"`
   - `bypass_method: "waf_cookies"`（需要获取 `acw_tc`）
   - `sign_in_path: null`（查询用户信息时自动签到）
   - `use_proxy: true`
