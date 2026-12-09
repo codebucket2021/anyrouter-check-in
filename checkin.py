@@ -356,6 +356,9 @@ def login_with_api(
 					access_token = data.get('access_token')
 					user = data.get('user') if isinstance(data.get('user'), dict) else data
 					api_user = str(user['id']) if isinstance(user, dict) and user.get('id') is not None else None
+					session_obj = data.get('session') if isinstance(data.get('session'), dict) else None
+					raw_sid = session_obj.get('sid') if session_obj else None
+					session_id = raw_sid if isinstance(raw_sid, str) and raw_sid else None
 					merged_cookies = {**waf_cookies, **dict(client.cookies)}
 					if isinstance(access_token, str) and access_token:
 						success_msg = f'[SUCCESS] {account_name}: API login successful (Bearer token acquired)'
@@ -367,6 +370,7 @@ def login_with_api(
 								cookies=merged_cookies,
 								api_user=api_user,
 								access_token=access_token,
+								session_id=session_id,
 							),
 							False,
 						)
@@ -563,6 +567,31 @@ def refresh_access_token(
 		return None, None
 
 
+def logout_api_session(
+	client,
+	account_name: str,
+	provider_config: ProviderConfig,
+	headers: dict[str, str],
+	*,
+	session_id: str | None = None,
+) -> None:
+	"""签到结束后主动注销本次 API 临时登录会话，避免服务端活跃会话堆积。"""
+	if not provider_config.logout_api_path:
+		return
+	logout_url = f'{provider_config.domain}{provider_config.logout_api_path}'
+	logout_headers = headers.copy()
+	if session_id:
+		logout_headers['X-Auth-Session'] = session_id
+	try:
+		response = client.post(logout_url, headers=logout_headers, timeout=15)
+		if response.status_code == 200:
+			debug_print(f'[INFO] {account_name}: Temporary API session logged out')
+		else:
+			debug_print(f'[INFO] {account_name}: Session logout returned HTTP {response.status_code}')
+	except Exception as e:
+		debug_print(f'[INFO] {account_name}: Session logout skipped ({e})')
+
+
 def get_checkin_status(
 	client,
 	account_name: str,
@@ -715,6 +744,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 	all_cookies = None
 	resolved_api_user: str | None = None
 	resolved_access_token: str | None = None
+	resolved_session_id: str | None = None
 	auth_method = None
 	if account.has_login_credentials():
 		login_identifier = account.get_login_identifier()
@@ -764,6 +794,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 			all_cookies = login_result.cookies
 			resolved_api_user = login_result.api_user
 			resolved_access_token = login_result.access_token
+			resolved_session_id = login_result.session_id
 		else:
 			print(f'[FAILED] {account_name}: Password login failed, will not use stale session cookies')
 			return False, None, None
@@ -788,6 +819,8 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		provider_config,
 		api_user_override=resolved_api_user,
 		access_token=resolved_access_token,
+		session_id=resolved_session_id,
+		cleanup_session=(auth_method == 'api password (bearer)'),
 		use_proxy=provider_config.use_proxy,
 	)
 
@@ -800,6 +833,8 @@ def run_check_in_requests(
 	*,
 	api_user_override: str | None = None,
 	access_token: str | None = None,
+	session_id: str | None = None,
+	cleanup_session: bool = False,
 	use_proxy: bool = False,
 ) -> tuple[bool, dict | None, dict | None]:
 	"""执行 HTTP 签到请求（同步，避免在 async 上下文中使用阻塞 httpx）。"""
@@ -823,25 +858,35 @@ def run_check_in_requests(
 			elif api_user:
 				headers[provider_config.api_user_key] = api_user
 
-			user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
-			user_info_before = get_user_info(client, headers, user_info_url)
-			if user_info_before and user_info_before.get('success'):
-				print(user_info_before['display'])
-			elif user_info_before:
-				print(user_info_before.get('error', 'Unknown error'))
+			try:
+				user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
+				user_info_before = get_user_info(client, headers, user_info_url)
+				if user_info_before and user_info_before.get('success'):
+					print(user_info_before['display'])
+				elif user_info_before:
+					print(user_info_before.get('error', 'Unknown error'))
 
-			if provider_config.needs_manual_check_in():
-				success = execute_check_in(client, account_name, provider_config, headers)
+				if provider_config.needs_manual_check_in():
+					success = execute_check_in(client, account_name, provider_config, headers)
+					user_info_after = get_user_info(client, headers, user_info_url)
+					return success, user_info_before, user_info_after
+
 				user_info_after = get_user_info(client, headers, user_info_url)
-				return success, user_info_before, user_info_after
-
-			user_info_after = get_user_info(client, headers, user_info_url)
-			if user_info_after and user_info_after.get('success'):
-				print(f'[INFO] {account_name}: Check-in completed automatically (triggered by user info request)')
-				return True, user_info_before, user_info_after
-			error = user_info_after.get('error', 'Unknown error') if user_info_after else 'Unknown error'
-			print(f'[FAILED] {account_name}: Auto check-in failed - {error}')
-			return False, user_info_before, user_info_after
+				if user_info_after and user_info_after.get('success'):
+					print(f'[INFO] {account_name}: Check-in completed automatically (triggered by user info request)')
+					return True, user_info_before, user_info_after
+				error = user_info_after.get('error', 'Unknown error') if user_info_after else 'Unknown error'
+				print(f'[FAILED] {account_name}: Auto check-in failed - {error}')
+				return False, user_info_before, user_info_after
+			finally:
+				if cleanup_session and provider_config.uses_bearer_auth() and 'Authorization' in headers:
+					logout_api_session(
+						client,
+						account_name,
+						provider_config,
+						headers,
+						session_id=session_id,
+					)
 
 	except Exception as e:
 		print(f'[FAILED] {account_name}: Error occurred during check-in process - {str(e)[:50]}...')

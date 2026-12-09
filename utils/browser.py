@@ -157,6 +157,7 @@ class BrowserLoginResult:
 	cookies: dict[str, str]
 	api_user: str | None = None
 	access_token: str | None = None
+	session_id: str | None = None
 
 
 @dataclass(frozen=True)

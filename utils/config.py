@@ -23,6 +23,7 @@ class ProviderConfig:
 	auth_mode: Literal['legacy_cookie', 'bearer'] = 'legacy_cookie'
 	login_api_path: str = '/api/user/login'
 	refresh_api_path: str = '/api/user/auth/refresh'
+	logout_api_path: str = '/api/user/auth/logout'
 	bypass_method: Literal['waf_cookies'] | None = None
 	waf_cookie_names: List[str] | None = None
 	use_proxy: bool = False
@@ -71,6 +72,10 @@ class ProviderConfig:
 			refresh_api_path=data.get(
 				'refresh_api_path',
 				defaults.refresh_api_path if defaults else '/api/user/auth/refresh',
+			),
+			logout_api_path=data.get(
+				'logout_api_path',
+				defaults.logout_api_path if defaults else '/api/user/auth/logout',
 			),
 			bypass_method=data.get('bypass_method', defaults.bypass_method if defaults else None),
 			waf_cookie_names=data.get('waf_cookie_names', defaults.waf_cookie_names if defaults else None),
