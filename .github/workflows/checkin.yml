@@ -15,6 +15,9 @@ jobs:
   checkin:
     runs-on: ubuntu-latest
     environment: production
+    permissions:
+      contents: read
+      actions: write
     env:
       PYTHONIOENCODING: utf-8
       PYTHONUNBUFFERED: 1
@@ -128,11 +131,31 @@ jobs:
         path: checkin_screenshots/
         if-no-files-found: warn
         include-hidden-files: true
-        retention-days: 14
+        retention-days: 7
 
     - name: 停止代理
       if: always()
       run: bash scripts/stop_mihomo_proxy.sh
+
+    - name: 清理 7 天前的执行记录
+      if: always()
+      continue-on-error: true
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        HTTP_PROXY: ''
+        HTTPS_PROXY: ''
+      run: |
+        cutoff=$(date -u -d '7 days ago' +'%Y-%m-%dT%H:%M:%SZ')
+        echo "清理 ${cutoff} 之前已完成的 Workflow 执行记录..."
+        ids=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?per_page=100" --paginate \
+          --jq ".workflow_runs[] | select(.status == \"completed\" and .created_at < \"${cutoff}\") | .id")
+        deleted=0
+        for id in $ids; do
+          if gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/runs/${id}" >/dev/null 2>&1; then
+            deleted=$((deleted + 1))
+          fi
+        done
+        echo "已清理 ${deleted} 条过期执行记录"
 
     - name: 执行结果
       if: always()
