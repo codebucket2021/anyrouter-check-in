@@ -47,3 +47,35 @@ def test_provider_from_dict_inherits_profile_persistence_from_defaults():
 	)
 
 	assert provider.persist_profile is True
+
+
+def test_builtin_anyrouter_uses_new_api_bearer_defaults(monkeypatch):
+	monkeypatch.delenv('PROVIDERS', raising=False)
+
+	config = AppConfig.load_from_env()
+	anyrouter = config.providers['anyrouter']
+	agentrouter = config.providers['agentrouter']
+
+	assert anyrouter.login_path == '/sign-in'
+	assert anyrouter.sign_in_path == '/api/user/checkin'
+	assert anyrouter.checkin_status_path == '/api/user/checkin'
+	assert anyrouter.auth_mode == 'bearer'
+	assert anyrouter.uses_bearer_auth() is True
+	assert anyrouter.login_api_path == '/api/user/login'
+	assert anyrouter.refresh_api_path == '/api/user/auth/refresh'
+
+	assert agentrouter.auth_mode == 'legacy_cookie'
+	assert agentrouter.uses_bearer_auth() is False
+	assert agentrouter.sign_in_path is None
+
+
+def test_provider_override_inherits_domain_and_auth_mode(monkeypatch):
+	monkeypatch.setenv('PROVIDERS', json.dumps({'anyrouter': {'use_proxy': True}}))
+
+	config = AppConfig.load_from_env()
+	anyrouter = config.providers['anyrouter']
+
+	assert anyrouter.domain == 'https://anyrouter.top'
+	assert anyrouter.use_proxy is True
+	assert anyrouter.auth_mode == 'bearer'
+	assert anyrouter.sign_in_path == '/api/user/checkin'

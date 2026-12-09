@@ -7,8 +7,10 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import sys
 from datetime import datetime
+from urllib.parse import urlparse
 
 if hasattr(sys.stdout, 'reconfigure'):
 	sys.stdout.reconfigure(line_buffering=True)
@@ -16,7 +18,6 @@ if hasattr(sys.stderr, 'reconfigure'):
 	sys.stderr.reconfigure(line_buffering=True)
 
 import httpx
-from cloakbrowser import launch_async
 from dotenv import load_dotenv
 
 from utils.browser import (
@@ -30,10 +31,10 @@ from utils.browser import (
 	prepare_browser_page,
 	save_login_screenshot,
 	take_pending_screenshots,
-	verify_browser_login,
+	verify_browser_session,
 	wait_for_waf_ready,
 )
-from utils.config import AccountConfig, AppConfig, load_accounts_config
+from utils.config import AccountConfig, AppConfig, ProviderConfig, load_accounts_config
 from utils.debug import debug_print, is_debug_enabled
 from utils.notify import notify
 from utils.proxy import get_playwright_proxy, get_proxy_server
@@ -41,6 +42,60 @@ from utils.proxy import get_playwright_proxy, get_proxy_server
 load_dotenv()
 
 BALANCE_HASH_FILE = 'balance_hash.txt'
+DEFAULT_USER_AGENT = (
+	'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36'
+)
+_ALIYUN_ACW_POS = (
+	0xF,
+	0x23,
+	0x1D,
+	0x18,
+	0x21,
+	0x10,
+	0x1,
+	0x26,
+	0xA,
+	0x9,
+	0x13,
+	0x1F,
+	0x28,
+	0x1B,
+	0x16,
+	0x17,
+	0x19,
+	0xD,
+	0x6,
+	0xB,
+	0x27,
+	0x12,
+	0x14,
+	0x8,
+	0xE,
+	0x15,
+	0x20,
+	0x1A,
+	0x2,
+	0x1E,
+	0x7,
+	0x4,
+	0x11,
+	0x5,
+	0x3,
+	0x1C,
+	0x22,
+	0x25,
+	0xC,
+	0x24,
+)
+_ALIYUN_ACW_MASK = '3000176000856006061501533003690027800375'
+_ALREADY_CHECKED_KEYWORDS = (
+	'已经签到',
+	'已签到',
+	'重复签到',
+	'already checked',
+	'already signed',
+	'checked in today',
+)
 
 
 def load_balance_hash():
@@ -87,14 +142,106 @@ def parse_cookies(cookies_data):
 	return {}
 
 
+def solve_aliyun_acw_sc_v2(arg1: str) -> str:
+	"""根据阿里云 ESA/WAF JS 挑战中的 arg1 计算 acw_sc__v2 cookie 值。"""
+	ordered = [''] * len(_ALIYUN_ACW_POS)
+	for idx, ch in enumerate(arg1):
+		for z, pos in enumerate(_ALIYUN_ACW_POS):
+			if pos == idx + 1:
+				ordered[z] = ch
+	reordered = ''.join(ordered)
+	length = min(len(reordered), len(_ALIYUN_ACW_MASK))
+	return ''.join(
+		f'{int(reordered[i : i + 2], 16) ^ int(_ALIYUN_ACW_MASK[i : i + 2], 16):02x}' for i in range(0, length, 2)
+	)
+
+
+def _build_base_headers(domain: str) -> dict[str, str]:
+	return {
+		'User-Agent': DEFAULT_USER_AGENT,
+		'Accept': 'application/json, text/plain, */*',
+		'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+		'Accept-Encoding': 'gzip, deflate, br, zstd',
+		'Referer': domain,
+		'Origin': domain,
+		'Connection': 'keep-alive',
+		'Sec-Fetch-Dest': 'empty',
+		'Sec-Fetch-Mode': 'cors',
+		'Sec-Fetch-Site': 'same-origin',
+	}
+
+
+def _build_httpx_client_kwargs(account_name: str, *, use_proxy: bool = False, timeout: float = 30.0) -> dict:
+	client_kwargs: dict = {'http2': True, 'timeout': timeout}
+	proxy_url = get_proxy_server(use_proxy=use_proxy)
+	if proxy_url:
+		client_kwargs['proxy'] = proxy_url
+		if is_debug_enabled():
+			print(f'[INFO] {account_name}: HTTP client proxy enabled: {proxy_url}')
+		else:
+			print(f'[INFO] {account_name}: HTTP client proxy enabled')
+	elif use_proxy:
+		print(f'[WARN] {account_name}: Provider requires proxy but CHECKIN_PROXY_URL is not set')
+	return client_kwargs
+
+
+def get_waf_cookies_via_http(
+	account_name: str,
+	domain: str,
+	login_url: str,
+	required_cookies: list[str],
+	*,
+	use_proxy: bool = False,
+) -> dict[str, str] | None:
+	"""通过纯 HTTP 请求解算阿里云 ESA WAF 挑战并验证可用性，失败时返回 None 交由浏览器兜底。"""
+	try:
+		client_kwargs = _build_httpx_client_kwargs(account_name, use_proxy=use_proxy, timeout=15.0)
+		host = urlparse(domain).hostname or ''
+		headers = {'User-Agent': DEFAULT_USER_AGENT, 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8'}
+
+		with httpx.Client(**client_kwargs) as client:
+			response = client.get(login_url, headers=headers)
+			waf_cookies = {k: v for k, v in client.cookies.items() if k in required_cookies and v}
+
+			if 'acw_sc__v2' in required_cookies and 'acw_sc__v2' not in waf_cookies:
+				match = re.search(r"arg1='([0-9A-Fa-f]+)'", response.text)
+				if match:
+					acw_sc_v2 = solve_aliyun_acw_sc_v2(match.group(1))
+					waf_cookies['acw_sc__v2'] = acw_sc_v2
+					client.cookies.set('acw_sc__v2', acw_sc_v2, domain=host)
+
+			missing = [c for c in required_cookies if c not in waf_cookies]
+			if missing:
+				debug_print(f'[INFO] {account_name}: HTTP WAF solver missing cookies: {missing}')
+				return None
+
+			verify_resp = client.get(f'{domain}/api/status', headers=headers)
+			if verify_resp.status_code == 200:
+				try:
+					verify_data = verify_resp.json()
+					if isinstance(verify_data, dict) and verify_data.get('success') is True:
+						print(f'[SUCCESS] {account_name}: Successfully got {len(waf_cookies)} WAF cookies via HTTP')
+						return waf_cookies
+				except json.JSONDecodeError:
+					pass
+
+			debug_print(f'[INFO] {account_name}: HTTP WAF verification did not return valid /api/status JSON')
+			return None
+	except Exception as e:
+		debug_print(f'[INFO] {account_name}: HTTP WAF solver failed ({e}), will fall back to browser')
+		return None
+
+
 async def get_waf_cookies_with_browser(
 	account_name: str,
 	login_url: str,
 	required_cookies: list[str],
 	*,
 	use_proxy: bool = False,
-):
+) -> dict[str, str] | None:
 	"""使用浏览器获取 WAF cookies"""
+	from cloakbrowser import launch_async
+
 	print(f'[PROCESSING] {account_name}: Starting browser to get WAF cookies...')
 
 	launch_kwargs: dict = {'headless': True}
@@ -137,6 +284,112 @@ async def get_waf_cookies_with_browser(
 		print(f'[FAILED] {account_name}: Error occurred while getting WAF cookies: {e}')
 		await browser.close()
 		return None
+
+
+async def get_waf_cookies(
+	account_name: str,
+	provider_config: ProviderConfig,
+) -> dict[str, str] | None:
+	"""优先通过纯 HTTP 获取 WAF cookies，失败时自动回退至浏览器。"""
+	if not provider_config.needs_waf_cookies():
+		return {}
+
+	required_cookies = provider_config.waf_cookie_names or []
+	login_url = f'{provider_config.domain}{provider_config.login_path}'
+	waf_cookies = await asyncio.to_thread(
+		get_waf_cookies_via_http,
+		account_name,
+		provider_config.domain,
+		login_url,
+		required_cookies,
+		use_proxy=provider_config.use_proxy,
+	)
+	if waf_cookies:
+		return waf_cookies
+
+	print(f'[INFO] {account_name}: Falling back to browser for WAF cookies...')
+	return await get_waf_cookies_with_browser(
+		account_name,
+		login_url,
+		required_cookies,
+		use_proxy=provider_config.use_proxy,
+	)
+
+
+def login_with_api(
+	account_name: str,
+	provider_config: ProviderConfig,
+	username: str,
+	password: str,
+	waf_cookies: dict[str, str],
+) -> tuple[BrowserLoginResult | None, bool]:
+	"""通过新版 New API 登录接口直接换取 Bearer access_token。
+
+	返回 (BrowserLoginResult | None, should_fallback_to_browser)。
+	"""
+	print(f'[PROCESSING] {account_name}: Logging in via API ({provider_config.login_api_path})...')
+	client_kwargs = _build_httpx_client_kwargs(account_name, use_proxy=provider_config.use_proxy)
+
+	try:
+		with httpx.Client(**client_kwargs) as client:
+			client.cookies.update(waf_cookies)
+			headers = _build_base_headers(provider_config.domain)
+			headers['Content-Type'] = 'application/json'
+
+			login_url = f'{provider_config.domain}{provider_config.login_api_path}?turnstile='
+			response = client.post(
+				login_url,
+				headers=headers,
+				json={'username': username, 'password': password},
+				timeout=30,
+			)
+
+			try:
+				payload = response.json()
+			except json.JSONDecodeError:
+				print(f'[WARN] {account_name}: API login returned non-JSON response (HTTP {response.status_code})')
+				return None, True
+
+			if response.status_code == 200 and isinstance(payload, dict) and payload.get('success') is True:
+				data = payload.get('data')
+				if isinstance(data, dict):
+					access_token = data.get('access_token')
+					user = data.get('user') if isinstance(data.get('user'), dict) else data
+					api_user = str(user['id']) if isinstance(user, dict) and user.get('id') is not None else None
+					merged_cookies = {**waf_cookies, **dict(client.cookies)}
+					if isinstance(access_token, str) and access_token:
+						success_msg = f'[SUCCESS] {account_name}: API login successful (Bearer token acquired)'
+						if is_debug_enabled() and api_user:
+							success_msg += f', api_user={api_user}'
+						print(success_msg)
+						return (
+							BrowserLoginResult(
+								cookies=merged_cookies,
+								api_user=api_user,
+								access_token=access_token,
+							),
+							False,
+						)
+					if data.get('verification_required') or data.get('flow_token'):
+						print(f'[FAILED] {account_name}: API login requires 2FA/passkey verification')
+						return None, False
+
+			error_msg = ''
+			if isinstance(payload, dict):
+				error_msg = str(payload.get('message') or payload.get('msg') or payload.get('code') or 'Unknown error')
+			else:
+				error_msg = f'HTTP {response.status_code}'
+
+			lower_err = error_msg.lower()
+			if any(keyword in lower_err for keyword in ('turnstile', 'captcha', 'encrypt', 'waf')):
+				print(f'[WARN] {account_name}: API login requires browser verification ({error_msg})')
+				return None, True
+
+			print(f'[FAILED] {account_name}: API login failed (HTTP {response.status_code}) - {error_msg}')
+			return None, False
+	except Exception as e:
+		print(f'[WARN] {account_name}: API login request error: {e}')
+		return None, True
 
 
 async def login_with_credentials(
@@ -201,12 +454,18 @@ async def login_with_credentials(
 		else:
 			print(f'[INFO] {account_name}: Browser profile already logged in')
 
-		console_url = f'{provider_config.domain}/console'
-		user_profile = await verify_browser_login(page, console_url, timeout_ms)
-		if not user_profile:
+		verify_path = '/dashboard' if provider_config.uses_bearer_auth() else '/console'
+		verify_url = f'{provider_config.domain}{verify_path}'
+		user_profile, access_token = await verify_browser_session(
+			page,
+			verify_url,
+			timeout_ms,
+			require_access_token=provider_config.uses_bearer_auth(),
+		)
+		if not user_profile or (provider_config.uses_bearer_auth() and not access_token):
 			cookies = await context.cookies()
 			cookie_names = [c.get('name') for c in cookies if c.get('name')]
-			print(f'[FAILED] {account_name}: Login failed - /api/user/self not verified')
+			print(f'[FAILED] {account_name}: Login failed - user session not verified')
 			debug_print(f'[INFO] {account_name}: Current URL: {page.url}')
 			debug_print(f'[INFO] {account_name}: Got cookies: {cookie_names}')
 			await save_login_screenshot(page, provider_name, account_name, 'not-authenticated')
@@ -220,11 +479,13 @@ async def login_with_credentials(
 		api_user = str(user_profile['id']) if user_profile.get('id') is not None else None
 
 		success_msg = f'[SUCCESS] {account_name}: Login successful, got {len(all_cookies)} cookies'
+		if access_token:
+			success_msg += ', bearer=true'
 		if is_debug_enabled() and api_user:
 			success_msg += f', api_user={api_user}'
 		print(success_msg)
 		await context.close()
-		return BrowserLoginResult(cookies=all_cookies, api_user=api_user)
+		return BrowserLoginResult(cookies=all_cookies, api_user=api_user, access_token=access_token)
 
 	except Exception as e:
 		print(f'[FAILED] {account_name}: Error during login: {e}')
@@ -256,30 +517,100 @@ def get_user_info(client, headers, user_info_url: str):
 		return {'success': False, 'error': f'Failed to get user info: {str(e)[:50]}...'}
 
 
-async def prepare_cookies(account_name: str, provider_config, user_cookies: dict) -> dict | None:
+async def prepare_cookies(account_name: str, provider_config: ProviderConfig, user_cookies: dict) -> dict | None:
 	"""准备请求所需的 cookies（可能包含 WAF cookies）"""
-	waf_cookies = {}
-
 	if provider_config.needs_waf_cookies():
-		login_url = f'{provider_config.domain}{provider_config.login_path}'
-		waf_cookies = await get_waf_cookies_with_browser(
-			account_name,
-			login_url,
-			provider_config.waf_cookie_names,
-			use_proxy=provider_config.use_proxy,
-		)
+		waf_cookies = await get_waf_cookies(account_name, provider_config)
 		if not waf_cookies:
 			print(f'[FAILED] {account_name}: Unable to get WAF cookies')
 			return None
 	else:
 		print(f'[INFO] {account_name}: Bypass WAF not required, using user cookies directly')
+		waf_cookies = {}
 
 	return {**waf_cookies, **user_cookies}
 
 
-def execute_check_in(client, account_name: str, provider_config, headers: dict):
-	"""执行签到请求"""
-	print(f'[NETWORK] {account_name}: Executing check-in')
+def refresh_access_token(
+	client,
+	account_name: str,
+	provider_config: ProviderConfig,
+	headers: dict[str, str],
+) -> tuple[str | None, str | None]:
+	"""使用刷新 Cookie 调用 /api/user/auth/refresh 换取 Bearer access_token。"""
+	refresh_url = f'{provider_config.domain}{provider_config.refresh_api_path}'
+	print(f'[NETWORK] {account_name}: Refreshing access token via {provider_config.refresh_api_path}')
+	try:
+		response = client.post(refresh_url, headers=headers, timeout=30)
+		if response.status_code == 200:
+			payload = response.json()
+			data = payload.get('data') if isinstance(payload, dict) else None
+			if isinstance(payload, dict) and payload.get('success') is True and isinstance(data, dict):
+				token = data.get('access_token')
+				user = data.get('user') if isinstance(data.get('user'), dict) else None
+				api_user = str(user['id']) if user and user.get('id') is not None else None
+				if isinstance(token, str) and token:
+					print(f'[SUCCESS] {account_name}: Refreshed Bearer access token')
+					return token, api_user
+
+		print(
+			f'[FAILED] {account_name}: Failed to refresh access token (HTTP {response.status_code}). '
+			'New API v1.0 rotates refresh cookies on each use; configure username/email + password instead.'
+		)
+		return None, None
+	except Exception as e:
+		print(f'[FAILED] {account_name}: Error refreshing access token: {str(e)[:80]}')
+		return None, None
+
+
+def get_checkin_status(
+	client,
+	account_name: str,
+	provider_config: ProviderConfig,
+	headers: dict[str, str],
+) -> dict | None:
+	"""查询当月签到状态（GET /api/user/checkin?month=YYYY-MM）。"""
+	if not provider_config.checkin_status_path:
+		return None
+	month = datetime.now().strftime('%Y-%m')
+	status_url = f'{provider_config.domain}{provider_config.checkin_status_path}?month={month}'
+	try:
+		response = client.get(status_url, headers=headers, timeout=30)
+		if response.status_code == 200:
+			payload = response.json()
+			if isinstance(payload, dict) and payload.get('success') is True:
+				data = payload.get('data')
+				if isinstance(data, dict):
+					return data
+	except Exception as e:
+		debug_print(f'[INFO] {account_name}: Failed to query check-in status: {e}')
+	return None
+
+
+def _is_already_checked_message(error_msg: str) -> bool:
+	lower_msg = error_msg.lower()
+	return any(keyword in lower_msg for keyword in _ALREADY_CHECKED_KEYWORDS)
+
+
+def execute_check_in(client, account_name: str, provider_config: ProviderConfig, headers: dict):
+	"""执行签到请求（支持新版 /api/user/checkin 状态预检与旧版兼容）。"""
+	if provider_config.checkin_status_path:
+		status_data = get_checkin_status(client, account_name, provider_config, headers)
+		stats = status_data.get('stats') if isinstance(status_data, dict) else None
+		if isinstance(stats, dict) and stats.get('checked_in_today') is True:
+			today_str = datetime.now().strftime('%Y-%m-%d')
+			today_award = None
+			for rec in stats.get('records') or []:
+				if isinstance(rec, dict) and rec.get('checkin_date') == today_str:
+					today_award = rec.get('quota_awarded')
+					break
+			if isinstance(today_award, (int, float)) and today_award > 0:
+				print(f'[SUCCESS] {account_name}: Already checked in today (+${today_award / 500000:.2f})')
+			else:
+				print(f'[SUCCESS] {account_name}: Already checked in today')
+			return True
+
+	print(f'[NETWORK] {account_name}: Executing check-in ({provider_config.sign_in_path})')
 
 	checkin_headers = headers.copy()
 	checkin_headers.update({'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'})
@@ -289,30 +620,48 @@ def execute_check_in(client, account_name: str, provider_config, headers: dict):
 
 	print(f'[RESPONSE] {account_name}: Response status code {response.status_code}')
 
+	parsed_json: dict | None = None
+	try:
+		body = response.json()
+		if isinstance(body, dict):
+			parsed_json = body
+	except json.JSONDecodeError:
+		parsed_json = None
+
 	if response.status_code == 200:
-		try:
-			result = response.json()
-			if result.get('ret') == 1 or result.get('code') == 0 or result.get('success'):
-				print(f'[SUCCESS] {account_name}: Check-in successful!')
+		if parsed_json is not None:
+			if parsed_json.get('ret') == 1 or parsed_json.get('code') == 0 or parsed_json.get('success') is True:
+				data = parsed_json.get('data')
+				quota_awarded = data.get('quota_awarded') if isinstance(data, dict) else None
+				if isinstance(quota_awarded, (int, float)) and quota_awarded > 0:
+					print(f'[SUCCESS] {account_name}: Check-in successful! Awarded +${quota_awarded / 500000:.2f}')
+				else:
+					print(f'[SUCCESS] {account_name}: Check-in successful!')
 				return True
-			else:
-				error_msg = result.get('msg', result.get('message', 'Unknown error'))
-				already_checked_keywords = ['已经签到', '已签到', '重复签到', 'already checked', 'already signed']
-				if any(keyword in error_msg.lower() for keyword in already_checked_keywords):
-					print(f'[SUCCESS] {account_name}: Already checked in today')
-					return True
-				print(f'[FAILED] {account_name}: Check-in failed - {error_msg}')
-				return False
-		except json.JSONDecodeError:
-			if 'success' in response.text.lower():
-				print(f'[SUCCESS] {account_name}: Check-in successful!')
+
+			error_msg = str(parsed_json.get('msg') or parsed_json.get('message') or 'Unknown error')
+			if _is_already_checked_message(error_msg):
+				print(f'[SUCCESS] {account_name}: Already checked in today')
 				return True
-			else:
-				print(f'[FAILED] {account_name}: Check-in failed - Invalid response format')
-				return False
-	else:
-		print(f'[FAILED] {account_name}: Check-in failed - HTTP {response.status_code}')
+			print(f'[FAILED] {account_name}: Check-in failed - {error_msg}')
+			return False
+
+		if 'success' in response.text.lower():
+			print(f'[SUCCESS] {account_name}: Check-in successful!')
+			return True
+		print(f'[FAILED] {account_name}: Check-in failed - Invalid response format')
 		return False
+
+	if parsed_json is not None:
+		error_msg = str(parsed_json.get('msg') or parsed_json.get('message') or f'HTTP {response.status_code}')
+		if _is_already_checked_message(error_msg):
+			print(f'[SUCCESS] {account_name}: Already checked in today')
+			return True
+		print(f'[FAILED] {account_name}: Check-in failed - HTTP {response.status_code} ({error_msg})')
+		return False
+
+	print(f'[FAILED] {account_name}: Check-in failed - HTTP {response.status_code}')
+	return False
 
 
 def format_check_in_notification(detail: dict) -> str:
@@ -362,26 +711,61 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 
 	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
 
-	# 邮箱密码优先
+	# 用户名/邮箱密码优先
 	all_cookies = None
 	resolved_api_user: str | None = None
+	resolved_access_token: str | None = None
 	auth_method = None
 	if account.has_login_credentials():
-		print(f'[INFO] {account_name}: Attempting email/password login (priority)...')
-		assert account.email is not None and account.password is not None
-		login_result = await login_with_credentials(
-			account_name,
-			provider_config,
-			account.provider,
-			account.email,
-			account.password,
-		)
+		login_identifier = account.get_login_identifier()
+		assert login_identifier is not None and account.password is not None
+		login_result: BrowserLoginResult | None = None
+
+		if provider_config.uses_bearer_auth():
+			print(f'[INFO] {account_name}: Attempting API username/password login (priority)...')
+			waf_cookies = await get_waf_cookies(account_name, provider_config)
+			should_fallback_to_browser = waf_cookies is None
+			if waf_cookies is not None:
+				login_result, should_fallback_to_browser = await asyncio.to_thread(
+					login_with_api,
+					account_name,
+					provider_config,
+					login_identifier,
+					account.password,
+					waf_cookies,
+				)
+				if login_result:
+					auth_method = 'api password (bearer)'
+
+			if login_result is None and should_fallback_to_browser:
+				print(f'[INFO] {account_name}: Falling back to browser login...')
+				login_result = await login_with_credentials(
+					account_name,
+					provider_config,
+					account.provider,
+					login_identifier,
+					account.password,
+				)
+				if login_result:
+					auth_method = 'browser password (bearer)'
+		else:
+			print(f'[INFO] {account_name}: Attempting email/password login (priority)...')
+			login_result = await login_with_credentials(
+				account_name,
+				provider_config,
+				account.provider,
+				login_identifier,
+				account.password,
+			)
+			if login_result:
+				auth_method = 'email/password'
+
 		if login_result:
 			all_cookies = login_result.cookies
 			resolved_api_user = login_result.api_user
-			auth_method = 'email/password'
+			resolved_access_token = login_result.access_token
 		else:
-			print(f'[FAILED] {account_name}: Email/password login failed, will not use stale session cookies')
+			print(f'[FAILED] {account_name}: Password login failed, will not use stale session cookies')
 			return False, None, None
 	else:
 		user_cookies = parse_cookies(account.cookies)
@@ -389,19 +773,21 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 			print(f'[FAILED] {account_name}: Invalid configuration format')
 			return False, None, None
 		all_cookies = await prepare_cookies(account_name, provider_config, user_cookies)
-		auth_method = 'session cookies'
+		auth_method = 'refresh cookies (bearer)' if provider_config.uses_bearer_auth() else 'session cookies'
 
-	if not all_cookies:
+	if all_cookies is None or (not all_cookies and not resolved_access_token):
 		return False, None, None
 
 	print(f'[AUTH] {account_name}: Using auth method -> {auth_method}')
 
-	return run_check_in_requests(
+	return await asyncio.to_thread(
+		run_check_in_requests,
 		all_cookies,
 		account,
 		account_name,
 		provider_config,
 		api_user_override=resolved_api_user,
+		access_token=resolved_access_token,
 		use_proxy=provider_config.use_proxy,
 	)
 
@@ -410,42 +796,31 @@ def run_check_in_requests(
 	all_cookies: dict,
 	account: AccountConfig,
 	account_name: str,
-	provider_config,
+	provider_config: ProviderConfig,
 	*,
 	api_user_override: str | None = None,
+	access_token: str | None = None,
 	use_proxy: bool = False,
 ) -> tuple[bool, dict | None, dict | None]:
 	"""执行 HTTP 签到请求（同步，避免在 async 上下文中使用阻塞 httpx）。"""
 	try:
-		client_kwargs: dict = {'http2': True, 'timeout': 30.0}
-		proxy_url = get_proxy_server(use_proxy=use_proxy)
-		if proxy_url:
-			client_kwargs['proxy'] = proxy_url
-			if is_debug_enabled():
-				print(f'[INFO] {account_name}: HTTP client proxy enabled: {proxy_url}')
-			else:
-				print(f'[INFO] {account_name}: HTTP client proxy enabled')
-		elif use_proxy:
-			print(f'[WARN] {account_name}: Provider requires proxy but CHECKIN_PROXY_URL is not set')
+		client_kwargs = _build_httpx_client_kwargs(account_name, use_proxy=use_proxy)
 
 		with httpx.Client(**client_kwargs) as client:
 			client.cookies.update(all_cookies)
 
-			headers = {
-				'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36',
-				'Accept': 'application/json, text/plain, */*',
-				'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-				'Accept-Encoding': 'gzip, deflate, br, zstd',
-				'Referer': provider_config.domain,
-				'Origin': provider_config.domain,
-				'Connection': 'keep-alive',
-				'Sec-Fetch-Dest': 'empty',
-				'Sec-Fetch-Mode': 'cors',
-				'Sec-Fetch-Site': 'same-origin',
-			}
+			headers = _build_base_headers(provider_config.domain)
 
 			api_user = api_user_override or account.api_user
-			if api_user:
+			if provider_config.uses_bearer_auth():
+				token = access_token
+				if not token:
+					token, refreshed_user = refresh_access_token(client, account_name, provider_config, headers)
+					if not token:
+						return False, None, None
+					api_user = api_user or refreshed_user
+				headers['Authorization'] = f'Bearer {token}'
+			elif api_user:
 				headers[provider_config.api_user_key] = api_user
 
 			user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
