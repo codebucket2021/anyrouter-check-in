@@ -91,6 +91,7 @@ def test_login_with_api_success(monkeypatch):
 						'access_token': 'tok-123',
 						'token_type': 'Bearer',
 						'user': {'id': 152508, 'username': 'linuxdo_152506'},
+						'session': {'sid': 'sid-abc'},
 					},
 				},
 			)
@@ -110,6 +111,7 @@ def test_login_with_api_success(monkeypatch):
 	assert result is not None
 	assert result.access_token == 'tok-123'
 	assert result.api_user == '152508'
+	assert result.session_id == 'sid-abc'
 	assert fake_client.calls[0][0] == 'POST'
 	assert fake_client.calls[0][1] == 'https://anyrouter.top/api/user/login?turnstile='
 	assert fake_client.calls[0][3] == {'username': 'linuxdo_152506', 'password': 'secret'}
@@ -280,3 +282,35 @@ def test_run_check_in_requests_legacy_cookie_keeps_new_api_user_header(monkeypat
 	assert before is not None and after is not None
 	assert fake_client.calls[0][2].get('new-api-user') == '99999'
 	assert 'Authorization' not in fake_client.calls[0][2]
+
+
+def test_run_check_in_requests_logs_out_temporary_api_session(monkeypatch):
+	provider = _make_bearer_provider()
+	account = AccountConfig(cookies=None, username='linuxdo_152506', password='secret', name='linux.do')
+	fake_client = FakeClient(
+		get_responses=[
+			FakeResponse(200, {'success': True, 'data': {'quota': 50000000, 'used_quota': 10000000}}),
+			FakeResponse(200, {'success': True, 'data': {'stats': {'checked_in_today': True, 'records': []}}}),
+			FakeResponse(200, {'success': True, 'data': {'quota': 50000000, 'used_quota': 10000000}}),
+		],
+		post_responses=[FakeResponse(200, {'success': True})],
+	)
+	monkeypatch.setattr(checkin.httpx, 'Client', lambda **kwargs: fake_client)
+
+	success, _, _ = checkin.run_check_in_requests(
+		{'acw_tc': '1'},
+		account,
+		'linux.do',
+		provider,
+		api_user_override='152508',
+		access_token='tok-xyz',
+		session_id='sid-temp',
+		cleanup_session=True,
+	)
+
+	assert success is True
+	logout_call = fake_client.calls[-1]
+	assert logout_call[0] == 'POST'
+	assert logout_call[1] == 'https://anyrouter.top/api/user/auth/logout'
+	assert logout_call[2].get('Authorization') == 'Bearer tok-xyz'
+	assert logout_call[2].get('X-Auth-Session') == 'sid-temp'
